@@ -83,8 +83,11 @@ if [[ -n "${GPG_KEY_NAME}" ]]; then
 fi
 
 # Collect and route RPM packages into <site>/fc<ver>/{x86_64,aarch64,SRPMS}
-STAGING_NOARCH="$(mktemp -d)"
-trap 'rm -rf "${STAGING_NOARCH}"' EXIT
+TMP_WORK="$(mktemp -d)"
+chmod 0700 "${TMP_WORK}"
+STAGING_NOARCH="${TMP_WORK}/noarch"
+mkdir -p "${STAGING_NOARCH}"
+trap 'rm -rf "${TMP_WORK}"' EXIT
 
 declare -A SEEN_DISTS=()
 declare -A SEEN_DIST_ARCHS=()
@@ -152,16 +155,25 @@ for dist_dir in "${!SEEN_DISTS[@]}"; do
     fi
 done
 
-# Sign RPMs if GPG is active
+# Sign RPMs if GPG is active (compatible with Fedora 45 RPM 6.1 %__gpg_sign_cmd)
+GPG_PASSFILE=""
 if [[ "${GPG_ENABLED}" -eq 1 ]]; then
     log "Signing RPM packages with key ${GPG_KEY_NAME}..."
+    if [[ -n "${GPG_PASSPHRASE:-}" ]]; then
+        GPG_PASSFILE="${TMP_WORK}/gpg-pass"
+        (umask 077 && printf '%s' "${GPG_PASSPHRASE}" > "${GPG_PASSFILE}")
+    fi
     while IFS= read -r -d '' pkg_file; do
-        if [[ -n "${GPG_PASSPHRASE:-}" ]]; then
-            rpmsign --define "_gpg_name ${GPG_KEY_NAME}" \
-                --define "__gpg_sign_cmd %{__gpg} gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --no-verbose --no-armor -u \"%{_gpg_name}\" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}" \
-                --addsign "${pkg_file}" 3<<<"${GPG_PASSPHRASE}"
+        if [[ -n "${GPG_PASSFILE}" ]]; then
+            rpmsign \
+                --define "_gpg_name ${GPG_KEY_NAME}" \
+                --define "_gpg_sign_cmd_extra_args --batch --yes --pinentry-mode loopback --passphrase-file ${GPG_PASSFILE}" \
+                --addsign "${pkg_file}"
         else
-            rpmsign --define "_gpg_name ${GPG_KEY_NAME}" --addsign "${pkg_file}"
+            rpmsign \
+                --define "_gpg_name ${GPG_KEY_NAME}" \
+                --define "_gpg_sign_cmd_extra_args --batch --yes" \
+                --addsign "${pkg_file}"
         fi
     done < <(find "${SITE_DIR}" -type f -name '*.rpm' -print0)
 fi
@@ -174,8 +186,8 @@ for dist_dir in "${!SEEN_DISTS[@]}"; do
         createrepo_c --update "${sub}"
         if [[ "${GPG_ENABLED}" -eq 1 && -f "${sub}/repodata/repomd.xml" ]]; then
             rm -f "${sub}/repodata/repomd.xml.asc"
-            if [[ -n "${GPG_PASSPHRASE:-}" ]]; then
-                gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" \
+            if [[ -n "${GPG_PASSFILE}" ]]; then
+                gpg --batch --yes --pinentry-mode loopback --passphrase-file "${GPG_PASSFILE}" \
                     --local-user "${GPG_KEY_NAME}" --detach-sign --armor "${sub}/repodata/repomd.xml"
             else
                 gpg --batch --yes --local-user "${GPG_KEY_NAME}" --detach-sign --armor "${sub}/repodata/repomd.xml"
@@ -183,6 +195,7 @@ for dist_dir in "${!SEEN_DISTS[@]}"; do
         fi
     done
 done
+[[ -n "${GPG_PASSFILE}" ]] && rm -f "${GPG_PASSFILE}"
 
 # Write DNF .repo configuration file
 REPO_FILE="${SITE_DIR}/${REPO_ID}.repo"
