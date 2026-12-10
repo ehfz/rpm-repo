@@ -1,0 +1,240 @@
+name: Build goose-lang (Fedora 45 RPM)
+
+on:
+  schedule:
+    # Check daily at 04:25 UTC for new upstream aardappel/goose releases
+    - cron: '25 4 * * *'
+  push:
+    branches:
+      - main
+    paths:
+      - 'goose-lang/**'
+      - '.github/workflows/goose-lang.yml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream aardappel/goose tag, branch, or commit (default: latest)'
+        required: false
+        default: 'latest'
+        type: string
+      mode:
+        description: 'Build strategy (auto = prebuilt first with source fallback)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - prebuilt
+          - source
+      pkg_release:
+        description: 'RPM Release number (e.g. 1 -> 1.fc45)'
+        required: false
+        default: '1'
+        type: string
+      force_rebuild:
+        description: 'Rebuild and overwrite release even if version is already published'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: goose-lang-fc45
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Check Latest Upstream Goose Version
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      rpm_version: ${{ steps.check.outputs.rpm_version }}
+      build_mode: ${{ steps.check.outputs.build_mode }}
+      pkg_release: ${{ steps.check.outputs.pkg_release }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Checkout rpm-repo
+        uses: actions/checkout@v4
+
+      - name: Resolve latest aardappel/goose tag and check existing releases
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ inputs.ref || 'latest' }}
+          INPUT_MODE: ${{ inputs.mode || 'auto' }}
+          INPUT_REL: ${{ inputs.pkg_release || '1' }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+        run: |
+          set -euo pipefail
+          bash ./goose-lang/resolve-latest.sh \
+            --mode "${INPUT_MODE}" \
+            --ref "${INPUT_REF}" \
+            --arch x86_64 \
+            --check-only \
+            --env-out /tmp/goose-resolved.env
+
+          source /tmp/goose-resolved.env
+          RELEASE_TAG="goose-lang-v${RPM_VERSION}-${INPUT_REL}.fc45"
+
+          SHOULD_BUILD="true"
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            if [[ "${FORCE_REBUILD}" == "true" ]]; then
+              echo "Release ${RELEASE_TAG} already exists, but force_rebuild=true -> rebuilding."
+            else
+              echo "Release ${RELEASE_TAG} is already published -> skipping build."
+              SHOULD_BUILD="false"
+            fi
+          fi
+
+          {
+            echo "upstream_tag=${UPSTREAM_TAG}"
+            echo "rpm_version=${RPM_VERSION}"
+            echo "build_mode=${BUILD_MODE}"
+            echo "pkg_release=${INPUT_REL}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "should_build=${SHOULD_BUILD}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-fc45:
+    name: Build & Smoke-Test fc45 RPMs
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout rpm-repo
+        uses: actions/checkout@v4
+
+      - name: Pull Fedora 45 container image
+        id: container
+        run: |
+          set -euo pipefail
+          if docker pull registry.fedoraproject.org/fedora:45; then
+            echo "image=registry.fedoraproject.org/fedora:45" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::warning::fedora:45 tag unavailable on mirror; falling back to fedora:rawhide"
+            docker pull registry.fedoraproject.org/fedora:rawhide
+            echo "image=registry.fedoraproject.org/fedora:rawhide" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build RPMs and run Fedora 45 install smoke tests
+        env:
+          FEDORA_IMAGE: ${{ steps.container.outputs.image }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ inputs.ref || 'latest' }}
+          BUILD_MODE: ${{ needs.resolve.outputs.build_mode }}
+          PKG_REL: ${{ needs.resolve.outputs.pkg_release }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e GITHUB_TOKEN="${GITHUB_TOKEN}" \
+            -e INPUT_REF="${INPUT_REF}" \
+            -e BUILD_MODE="${BUILD_MODE}" \
+            -e PKG_REL="${PKG_REL}" \
+            -v "${PWD}:/workspace" \
+            -w /workspace \
+            "${FEDORA_IMAGE}" \
+            bash -euxo pipefail -c '
+              dnf install -y \
+                rpm-build dnf-plugins-core glibc-devel gcc \
+                git-core curl tar gzip findutils gawk python3
+
+              if [[ "${BUILD_MODE}" == "source" ]]; then
+                dnf builddep -y --with from_source ./goose-lang/goose-lang.spec
+              fi
+
+              # Force .fc45 dist macro even if fallback rawhide image is used
+              mkdir -p ~/.rpmmacros.d
+              echo "%dist .fc45" > ~/.rpmmacros
+
+              bash ./goose-lang/build-rpm.sh \
+                --mode "${BUILD_MODE}" \
+                --ref "${INPUT_REF}" \
+                --release "${PKG_REL}" \
+                --outdir /workspace/dist/fc45 \
+                --clean
+
+              # End-to-end Fedora 45 installation & execution smoke test
+              dnf install -y \
+                /workspace/dist/fc45/x86_64/goose-lang-*.fc45.x86_64.rpm \
+                /workspace/dist/fc45/noarch/goose-lang-doc-*.fc45.noarch.rpm
+
+              export GOOSE_HOME="/tmp/goose-ci-home"
+              /usr/bin/goose version
+              /usr/bin/goose toolchain
+              /usr/bin/goose run /usr/share/goose/samples/01_tour.goose >/dev/null
+              /usr/bin/goose build -o /tmp/01_tour /usr/share/goose/samples/01_tour.goose
+              /tmp/01_tour >/dev/null
+
+              chown -R "'"$(id -u):$(id -g)"'" /workspace/dist /workspace/goose-lang/build || true
+            '
+
+      - name: Flatten release assets and compute SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find dist/fc45 -type f -name '*.rpm' -exec cp -pf {} release-assets/ \;
+          (
+            cd release-assets
+            sha256sum *.rpm > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Upload RPM workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.resolve.outputs.release_tag }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (${{ needs.resolve.outputs.release_tag }})
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.resolve.outputs.upstream_tag }}
+          RPM_VERSION: ${{ needs.resolve.outputs.rpm_version }}
+          PKG_REL: ${{ needs.resolve.outputs.pkg_release }}
+          BUILD_MODE: ${{ needs.resolve.outputs.build_mode }}
+        run: |
+          set -euo pipefail
+          REPO_SLUG="${GITHUB_REPOSITORY}"
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
+
+          cat > /tmp/release-notes.md <<EOF
+          ## Goose Programming Language (\`goose-lang\`) — Fedora 45 (\`fc45\`)
+
+          - **Upstream**: [\`aardappel/goose\` @ \`${UPSTREAM_TAG}\`](https://github.com/aardappel/goose/releases/tag/${UPSTREAM_TAG})
+          - **RPM Version**: \`${RPM_VERSION}-${PKG_REL}.fc45\`
+          - **Build Mode**: \`${BUILD_MODE}\`
+          - **Packager**: Safwan Ehfaz Saad (Knoah) \`<noreply@anrix.org>\`
+
+          ### Install via DNF Repository (Fedora 45 / DNF5)
+          \`\`\`bash
+          sudo dnf config-manager addrepo --from-repofile=${PAGES_URL}/ehfz-rpm-repo.repo
+          sudo dnf install goose-lang goose-lang-doc
+          \`\`\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${REPO_SLUG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber --repo "${REPO_SLUG}"
+            gh release edit "${RELEASE_TAG}" --notes-file /tmp/release-notes.md --repo "${REPO_SLUG}"
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --repo "${REPO_SLUG}" \
+              --title "goose-lang ${RPM_VERSION}-${PKG_REL}.fc45 (Goose ${UPSTREAM_TAG})" \
+              --notes-file /tmp/release-notes.md
+          fi
+
+  publish-dnf-repo:
+    name: Update GitHub Pages DNF Repository
+    needs: [resolve, build-fc45]
+    if: needs.resolve.outputs.should_build == 'true' && needs.build-fc45.result == 'success'
+    uses: ./.github/workflows/publish-dnf-repo.yml
+    secrets: inherit

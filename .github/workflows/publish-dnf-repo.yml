@@ -1,0 +1,104 @@
+name: Publish Fedora DNF Repository (GitHub Pages)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'scripts/publish-repo.sh'
+      - 'site/**'
+      - '.github/workflows/publish-dnf-repo.yml'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-dnf-repo
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy-repo:
+    name: Index RPM Metadata & Deploy GitHub Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout rpm-repo
+        uses: actions/checkout@v4
+
+      - name: Download published RPM assets across ehfz/rpm-repo GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p incoming-rpms
+          mapfile -t TAGS < <(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' || true)
+          if [[ "${#TAGS[@]}" -eq 0 ]]; then
+            echo "No GitHub Releases published yet; deploying initial empty DNF repo index."
+          else
+            for tag in "${TAGS[@]}"; do
+              echo "Fetching RPMs from release ${tag}..."
+              gh release download "${tag}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --pattern '*.rpm' \
+                --dir "incoming-rpms/${tag}" \
+                --clobber || true
+            done
+          fi
+
+      - name: Pull Fedora 45 container for createrepo_c & rpmsign
+        id: container
+        run: |
+          set -euo pipefail
+          if docker pull registry.fedoraproject.org/fedora:45; then
+            echo "image=registry.fedoraproject.org/fedora:45" >> "${GITHUB_OUTPUT}"
+          else
+            docker pull registry.fedoraproject.org/fedora:rawhide
+            echo "image=registry.fedoraproject.org/fedora:rawhide" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build DNF repository tree and static site
+        env:
+          FEDORA_IMAGE: ${{ steps.container.outputs.image }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_KEY_NAME: ${{ secrets.GPG_KEY_NAME }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          BASE_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
+
+          docker run --rm \
+            -e GPG_PRIVATE_KEY="${GPG_PRIVATE_KEY}" \
+            -e GPG_PASSPHRASE="${GPG_PASSPHRASE}" \
+            -e GPG_KEY_NAME="${GPG_KEY_NAME}" \
+            -v "${PWD}:/workspace" \
+            -w /workspace \
+            "${FEDORA_IMAGE}" \
+            bash -euo pipefail -c '
+              dnf install -y createrepo_c rpm-sign gnupg2 python3 findutils coreutils
+              bash ./scripts/publish-repo.sh \
+                --rpm-dir /workspace/incoming-rpms \
+                --site-dir /workspace/public \
+                --base-url "'"${BASE_URL}"'" \
+                --default-dist fc45
+              chown -R "'"$(id -u):$(id -g)"'" /workspace/public
+            '
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

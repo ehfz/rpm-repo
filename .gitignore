@@ -1,0 +1,12 @@
+# Local RPM build artifacts & generated repository directories
+/dist/
+/public/
+/incoming-rpms/
+/release-assets/
+/*/build/
+*.rpm
+*.tar.gz
+*.part
+SHA256SUMS*
+resolved.env
+.DS_Store
