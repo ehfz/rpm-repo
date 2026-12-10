@@ -21,15 +21,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-deploy-repo:
-    name: Index RPM Metadata & Deploy GitHub Pages
+  build-repo:
+    name: Sign RPMs & Index DNF Metadata
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout rpm-repo
         uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
 
       - name: Download published RPM assets across ehfz/rpm-repo GitHub Releases
         env:
@@ -91,14 +91,22 @@ jobs:
               chown -R "'"$(id -u):$(id -g)"'" /workspace/public
             '
 
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
       - name: Upload GitHub Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: ./public
 
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: build-repo
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
